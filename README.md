@@ -1,4 +1,4 @@
-## PearlPlus
+## PearlPlus c
 
 PearlPlus automatically detects new stasis pearls and registers them with its own pearl loader. Pearl throwers can then load these pearls through chat whispers.
 The config is saved to `plugins/config/pearlplus.json`
