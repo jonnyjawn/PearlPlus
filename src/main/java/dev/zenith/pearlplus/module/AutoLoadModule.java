@@ -5,6 +5,7 @@ import com.zenith.event.chat.WhisperChatEvent;
 import com.zenith.module.api.Module;
 import com.zenith.util.ChatUtil;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
 
@@ -37,11 +38,16 @@ public class AutoLoadModule extends Module {
         String name = sender.getName();
         UUID uuid = sender.getProfileId();
 
-        String loadCommand = PLUGIN_CONFIG.autoLoad.loadCommand == null || PLUGIN_CONFIG.autoLoad.loadCommand.isBlank()
+        String rawLoad = (PLUGIN_CONFIG.autoLoad.loadCommand == null || PLUGIN_CONFIG.autoLoad.loadCommand.isBlank())
                 ? "load" : PLUGIN_CONFIG.autoLoad.loadCommand.toLowerCase();
+        List<String> loadCommands = Arrays.stream(rawLoad.split(","))
+                .map(String::trim)
+                .filter(s -> !s.isBlank())
+                .toList();
+        boolean isLoad = loadCommands.stream().anyMatch(msg::startsWith);
 
         // Check whitelist for load commands
-        if (msg.startsWith(loadCommand)) {
+        if (isLoad) {
             if (PLUGIN_CONFIG.autoLoad.whitelistEnabled && !PLUGIN_CONFIG.whitelist.containsKey(uuid)) {
                 // Non-whitelisted player trying to load - ignore silently
                 return;
@@ -108,7 +114,7 @@ public class AutoLoadModule extends Module {
             return;
         }
 
-        if (!msg.startsWith(loadCommand)) return;
+        if (!isLoad) return;
 
         var playerEntry = PLUGIN_CONFIG.players.get(uuid);
         if (playerEntry == null || playerEntry.pearls.isEmpty()) {
