@@ -22,6 +22,13 @@ public class AutoDetectModule extends Module {
     private static final long STABLE_LOCATION_DURATION_MS = 3_000L;
     private static final long STORED_PEARL_REMOVAL_GRACE_MS = 60_000L;
     private static final int POSITION_HISTORY_LIMIT = 8;
+    private static final long WAITING_LOG_INTERVAL_MS = 60_000L;
+    // A thrown pearl spawns at the thrower's eye level minus 0.1, while cached players are positioned at their feet.
+    private static final double THROWER_EYE_HEIGHT = 1.52;
+    private static final double THROWER_SEARCH_RADIUS = 3.0;
+    private static final double THROWN_PEARL_MIN_SPEED_SQ = 0.25;
+    // The closest-player guess is only trustworthy while the pearl is still at the thrower's head.
+    private static final long THROWER_SEARCH_WINDOW_MS = 150L;
 
     private final Map<Integer, TrackedPearl> trackedPearls = new HashMap<>();
     private final PearlManager pearlManager = new PearlManager(this);
@@ -88,10 +95,12 @@ public class AutoDetectModule extends Module {
             BlockPosition position = blockPositionOf(entity);
             StoredPearlEntry storedEntry = findStoredPearlByColumn(position.x(), position.z()).orElse(null);
             OwnerInfo storedOwner = storedEntry != null ? storedEntry.ownerInfo() : null;
-            OwnerInfo resolvedOwner = resolveOwnerInfo(entity, entities).orElse(null);
-            OwnerInfo owner = selectOwner(resolvedOwner, storedOwner, null);
+            // These pearls were already in the world when we got here, so nobody standing nearby now threw them.
+            OwnerResolution resolution = resolveOwnerInfo(entity, entities, false);
+            OwnerInfo owner = selectOwner(resolution.owner(), storedOwner, null);
 
             TrackedPearl tracked = new TrackedPearl(position, owner, now);
+            tracked.setBlockedReason(resolution.blockedReason());
             tracked.setPearlId(storedEntry != null ? storedEntry.pearl().pearlId : null);
             if (storedEntry != null) {
                 acknowledgedColumns.add(columnOf(position));
@@ -104,6 +113,9 @@ public class AutoDetectModule extends Module {
         if (pendingReconnectGrace) {
             extendStoredPearlRemovalGracePeriod();
             pendingReconnectGrace = false;
+            // Anything already floating out there predates this session, so seed it rather than
+            // letting the loop below announce it as a fresh throw and guess at an owner for it.
+            markExistingPearls();
         }
 
         var entityCache = CACHE.getEntityCache();
@@ -133,12 +145,19 @@ public class AutoDetectModule extends Module {
             BlockPosition position = blockPositionOf(entity);
             StoredPearlEntry storedEntry = findStoredPearlByColumn(position.x(), position.z()).orElse(null);
             OwnerInfo storedOwner = storedEntry != null ? storedEntry.ownerInfo() : null;
-            OwnerInfo resolvedOwner = resolveOwnerInfo(entity, entities).orElse(null);
 
             TrackedPearl tracked = trackedPearls.get(entityId);
+            // Guessing by proximity is only allowed while a pearl is brand new and still unclaimed, otherwise
+            // whoever walks into the chamber would be handed every pearl that has no owner yet.
+            boolean allowClosestPlayer = tracked == null
+                    || (tracked.owner() == null && now - tracked.firstSeenAt() <= THROWER_SEARCH_WINDOW_MS);
+            OwnerResolution resolution = resolveOwnerInfo(entity, entities, allowClosestPlayer);
+            OwnerInfo resolvedOwner = resolution.owner();
+
             if (tracked == null) {
                 OwnerInfo owner = selectOwner(resolvedOwner, storedOwner, null);
                 tracked = new TrackedPearl(position, owner, now);
+                tracked.setBlockedReason(resolution.blockedReason());
                 tracked.setPearlId(storedEntry != null ? storedEntry.pearl().pearlId : null);
                 trackedPearls.put(entityId, tracked);
 
@@ -157,6 +176,7 @@ public class AutoDetectModule extends Module {
                 tracked.updatePosition(position, now);
                 OwnerInfo owner = selectOwner(resolvedOwner, storedOwner, tracked.owner());
                 tracked.setOwner(owner);
+                tracked.setBlockedReason(resolution.blockedReason());
                 if (storedEntry != null && storedEntry.pearl().pearlId != null) {
                     tracked.setPearlId(storedEntry.pearl().pearlId);
                 }
@@ -209,13 +229,19 @@ public class AutoDetectModule extends Module {
     private void attemptAutoRegistration(long now) {
         for (TrackedPearl tracked : trackedPearls.values()) {
             if (!tracked.ownerHasName() || tracked.owner().uuid() == null) {
-                if (!tracked.waitingForNameLogged()) {
-                    info("Waiting for thrower's name/uuid before auto-registering loader");
-                    tracked.markWaitingForNameLogged();
+                if (tracked.shouldLogWaiting(now)) {
+                    info(String.format(
+                            "Not registering pearl at %d %d %d yet: %s",
+                            tracked.blockX(),
+                            tracked.blockY(),
+                            tracked.blockZ(),
+                            tracked.waitingReason()
+                    ));
+                    tracked.markWaitingLogged(now);
                 }
                 continue;
             } else {
-                tracked.clearWaitingForNameLog();
+                tracked.clearWaitingLog();
             }
 
             if (!tracked.isStable(now)) {
@@ -395,43 +421,60 @@ public class AutoDetectModule extends Module {
         return false;
     }
 
-    private Optional<OwnerInfo> resolveOwnerInfo(Entity pearl, Map<Integer, Entity> entities) {
-        Optional<OwnerInfo> resolved = resolveOwnerFromProjectileOwner(pearl, entities);
-        if (resolved.isPresent() || !PLUGIN_CONFIG.autoDetect.distanceCheck) {
+    private OwnerResolution resolveOwnerInfo(Entity pearl, Map<Integer, Entity> entities, boolean allowClosestPlayer) {
+        OwnerResolution resolved = resolveOwnerFromProjectileOwner(pearl, entities);
+        if (resolved.owner() != null || !allowClosestPlayer || !PLUGIN_CONFIG.autoDetect.distanceCheck) {
             return resolved;
         }
-        return resolveOwnerFromClosestPlayer(pearl, entities);
+        OwnerResolution guessed = resolveOwnerFromClosestPlayer(pearl, entities);
+        return guessed.owner() != null ? guessed : resolved;
     }
 
-    private Optional<OwnerInfo> resolveOwnerFromProjectileOwner(Entity pearl, Map<Integer, Entity> entities) {
+    private OwnerResolution resolveOwnerFromProjectileOwner(Entity pearl, Map<Integer, Entity> entities) {
         var data = pearl.getObjectData();
         if (!(data instanceof ProjectileData projectileData)) {
-            return Optional.empty();
+            return OwnerResolution.blocked("the pearl spawn packet carried no projectile data"
+                    + (data == null ? "" : " (got " + data.getClass().getSimpleName() + ")"));
         }
 
+        // 0 is the vanilla "no owner" sentinel. Entity ids are signed and wrap negative on servers
+        // that have been up long enough, so every other value is a real thrower.
         int ownerEntityId = projectileData.getOwnerId();
-        if (ownerEntityId <= 0) {
-            return Optional.empty();
+        if (ownerEntityId == 0) {
+            return OwnerResolution.blocked("the server reported no thrower");
         }
 
         Entity ownerEntity = entities.get(ownerEntityId);
-        UUID ownerUuid = ownerEntity != null ? ownerEntity.getUuid() : null;
+        if (ownerEntity == null) {
+            return OwnerResolution.blocked("thrower entity " + ownerEntityId + " is not in range");
+        }
+
+        UUID ownerUuid = ownerEntity.getUuid();
         String ownerName = ownerUuid != null ? resolveOwnerName(ownerUuid).orElse(null) : null;
 
         if (ownerUuid == null && ownerName == null) {
-            return Optional.empty();
+            return OwnerResolution.blocked("thrower entity " + ownerEntityId + " has no uuid or name yet");
         }
-        return Optional.of(new OwnerInfo(ownerUuid, ownerName));
+        return OwnerResolution.resolved(new OwnerInfo(ownerUuid, ownerName));
     }
 
-    private Optional<OwnerInfo> resolveOwnerFromClosestPlayer(Entity pearl, Map<Integer, Entity> entities) {
+    private OwnerResolution resolveOwnerFromClosestPlayer(Entity pearl, Map<Integer, Entity> entities) {
         if (entities == null || entities.isEmpty()) {
-            return Optional.empty();
+            return OwnerResolution.blocked("no entities are cached");
+        }
+
+        // A pearl that was just thrown is still travelling at roughly 1.5 blocks a tick. One resting in a
+        // chamber is not, and guessing an owner for those is how every pearl ends up under one name.
+        double speedSq = pearl.getVelX() * pearl.getVelX()
+                + pearl.getVelY() * pearl.getVelY()
+                + pearl.getVelZ() * pearl.getVelZ();
+        if (speedSq < THROWN_PEARL_MIN_SPEED_SQ) {
+            return OwnerResolution.blocked("it is not moving like a pearl that was just thrown");
         }
 
         Optional<UUID> botUuid = determineBotUuid();
         Entity closest = null;
-        double closestDistanceSq = 2.0;
+        double closestDistanceSq = THROWER_SEARCH_RADIUS * THROWER_SEARCH_RADIUS;
         double pearlX = pearl.getX();
         double pearlY = pearl.getY();
         double pearlZ = pearl.getZ();
@@ -446,7 +489,7 @@ public class AutoDetectModule extends Module {
             }
 
             double dx = entity.getX() - pearlX;
-            double dy = entity.getY() - pearlY;
+            double dy = (entity.getY() + THROWER_EYE_HEIGHT) - pearlY;
             double dz = entity.getZ() - pearlZ;
             double distanceSq = dx * dx + dy * dy + dz * dz;
             if (distanceSq < closestDistanceSq) {
@@ -456,16 +499,16 @@ public class AutoDetectModule extends Module {
         }
 
         if (closest == null) {
-            return Optional.empty();
+            return OwnerResolution.blocked("no player was standing close enough to have thrown it");
         }
 
         UUID ownerUuid = closest.getUuid();
         String ownerName = ownerUuid != null ? resolveOwnerName(ownerUuid).orElse(null) : null;
 
         if (ownerUuid == null && ownerName == null) {
-            return Optional.empty();
+            return OwnerResolution.blocked("the closest player has no uuid or name yet");
         }
-        return Optional.of(new OwnerInfo(ownerUuid, ownerName));
+        return OwnerResolution.resolved(new OwnerInfo(ownerUuid, ownerName));
     }
 
     private Optional<String> resolveOwnerName(UUID ownerUuid) {
@@ -633,12 +676,28 @@ public class AutoDetectModule extends Module {
         }
     }
 
+    /**
+     * The outcome of trying to work out who threw a pearl. Carries why it failed so a pearl that never
+     * registers can say what it is waiting on instead of going quiet.
+     */
+    private record OwnerResolution(OwnerInfo owner, String blockedReason) {
+        static OwnerResolution resolved(OwnerInfo owner) {
+            return new OwnerResolution(owner, null);
+        }
+
+        static OwnerResolution blocked(String reason) {
+            return new OwnerResolution(null, reason);
+        }
+    }
+
     private static final class TrackedPearl {
         private BlockPosition position;
         private final Deque<BlockPosition> history = new ArrayDeque<>();
         private OwnerInfo owner;
         private String pearlId;
-        private boolean waitingForNameLogged;
+        private String blockedReason;
+        private long waitingLoggedAt;
+        private final long firstSeenAt;
         private long lastMovedAt;
         private boolean conflictNotified;
         private boolean registrationNotified;
@@ -651,9 +710,14 @@ public class AutoDetectModule extends Module {
         TrackedPearl(BlockPosition position, OwnerInfo owner, long timestamp, String pearlId) {
             this.position = position;
             this.owner = owner;
+            this.firstSeenAt = timestamp;
             this.lastMovedAt = timestamp;
             this.pearlId = pearlId;
             history.addLast(position);
+        }
+
+        long firstSeenAt() {
+            return firstSeenAt;
         }
 
         void updatePosition(BlockPosition newPosition, long timestamp) {
@@ -684,16 +748,27 @@ public class AutoDetectModule extends Module {
             return owner != null ? owner.describe() : "unknown";
         }
 
-        boolean waitingForNameLogged() {
-            return waitingForNameLogged;
+        void setBlockedReason(String blockedReason) {
+            this.blockedReason = blockedReason;
         }
 
-        void markWaitingForNameLogged() {
-            this.waitingForNameLogged = true;
+        String waitingReason() {
+            if (owner != null && owner.uuid() != null && !owner.hasName()) {
+                return "no name known yet for thrower " + owner.uuid();
+            }
+            return blockedReason != null ? blockedReason : "the thrower is still unknown";
         }
 
-        void clearWaitingForNameLog() {
-            this.waitingForNameLogged = false;
+        boolean shouldLogWaiting(long now) {
+            return waitingLoggedAt == 0L || now - waitingLoggedAt >= WAITING_LOG_INTERVAL_MS;
+        }
+
+        void markWaitingLogged(long now) {
+            this.waitingLoggedAt = now;
+        }
+
+        void clearWaitingLog() {
+            this.waitingLoggedAt = 0L;
         }
 
         boolean conflictNotified() {
