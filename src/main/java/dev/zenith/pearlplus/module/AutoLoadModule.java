@@ -172,13 +172,22 @@ public class AutoLoadModule extends Module {
             pearlFeedback = "Don't forget to drop down a new pearl, this is your last one!";
         }
 
+        if (PearlManager.isBusy()) {
+            sendClientPacketAsync(ChatUtil.getWhisperChatPacket(name,
+                    "PearlPlus is busy loading another pearl - try again in a moment."));
+            return;
+        }
+
         if (!pearlManager.isPearlPresent(pearl)) {
             sendClientPacketAsync(ChatUtil.getWhisperChatPacket(name, "No pearl detected. Attempting to load anyways."));
         }else{
             sendClientPacketAsync(ChatUtil.getWhisperChatPacket(name, "Loading pearl " + requestedPearl + "... "+pearlFeedback));
         }
 
-        pearlManager.loadPearl(pearl, name);
-        
+        PearlManager.LoadStart start = pearlManager.loadPearl(pearl, name);
+        if (start == PearlManager.LoadStart.BUSY) {
+            sendClientPacketAsync(ChatUtil.getWhisperChatPacket(name,
+                    "PearlPlus is busy loading another pearl - try again in a moment."));
+        }
     }
 }

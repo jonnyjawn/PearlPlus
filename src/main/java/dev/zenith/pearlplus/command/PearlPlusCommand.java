@@ -7,6 +7,8 @@ import com.zenith.command.api.CommandContext;
 import com.zenith.command.api.CommandUsage;
 import com.zenith.discord.Embed;
 import com.zenith.feature.whitelist.PlayerListsManager;
+import com.zenith.mc.block.BlockPos;
+import dev.zenith.pearlplus.PearlPlusConfig;
 import dev.zenith.pearlplus.module.AutoLoadModule;
 import dev.zenith.pearlplus.module.AutoDetectModule;
 import dev.zenith.pearlplus.module.PearlManager;
@@ -15,6 +17,7 @@ import java.util.UUID;
 
 import static com.mojang.brigadier.arguments.IntegerArgumentType.getInteger;
 import static com.mojang.brigadier.arguments.IntegerArgumentType.integer;
+import static com.zenith.Globals.CACHE;
 import static com.zenith.Globals.MODULE;
 import static com.zenith.command.brigadier.CustomStringArgumentType.getString;
 import static com.zenith.command.brigadier.CustomStringArgumentType.wordWithChars;
@@ -46,7 +49,8 @@ public class PearlPlusCommand extends Command {
                 "distancecheck <on/off>",
                 "autodefault <on/off>",
                 "whitelist <on/off / add / clear / list / remove>",
-                "droppearlafterload <on/off>"
+                "droppearlafterload <on/off>",
+                "sethome | sethome clear"
             )
             .aliases("pp")
             .build();
@@ -171,8 +175,14 @@ public class PearlPlusCommand extends Command {
                                 return 0;
                             }
 
-                            manager.loadPearl(playerEntry.pearls.get(resolvedPearlId), null);
-                            c.getSource().getEmbed().title("Loading pearl " + resolvedPearlId + " for " + name);
+                            PearlManager.LoadStart start = manager.loadPearl(playerEntry.pearls.get(resolvedPearlId), null);
+                            if (start == PearlManager.LoadStart.BUSY) {
+                                c.getSource().getEmbed().title("PearlPlus Is Busy")
+                                        .description("Another pearl load is already in progress. Try again once it finishes.")
+                                        .errorColor();
+                            } else {
+                                c.getSource().getEmbed().title("Loading pearl " + resolvedPearlId + " for " + name);
+                            }
                             return 0;
                         }))));
         
@@ -339,6 +349,28 @@ public class PearlPlusCommand extends Command {
                     PLUGIN_CONFIG.autoLoad.dropPearlAfterLoad = dropPearlAfterLoad;
                     c.getSource().getEmbed()
                             .title("Drop pearl after load " + toggleStrCaps(dropPearlAfterLoad));
+                    return 0;
+                })));
+
+        builder.then(literal("sethome")
+                .executes(c -> {
+                    if (CACHE == null || CACHE.getPlayerCache() == null || CACHE.getPlayerCache().getThePlayer() == null) {
+                        c.getSource().getEmbed().title("Can't Set Home")
+                                .description("Bot position is unavailable (not in-game).")
+                                .errorColor();
+                        return 0;
+                    }
+                    BlockPos pos = CACHE.getPlayerCache().getThePlayer().blockPos();
+                    int hx = (int) pos.x(), hy = (int) pos.y(), hz = (int) pos.z();
+                    PLUGIN_CONFIG.autoLoad.home = new PearlPlusConfig.AutoLoadConfig.HomePos(hx, hy, hz);
+                    c.getSource().getEmbed().title("Home Set")
+                            .description("Return-home position set to [" + hx + ", " + hy + ", " + hz + "].");
+                    return 0;
+                })
+                .then(literal("clear").executes(c -> {
+                    PLUGIN_CONFIG.autoLoad.home = null;
+                    c.getSource().getEmbed().title("Home Cleared")
+                            .description("The bot will capture its start position at load time again.");
                     return 0;
                 })));
 

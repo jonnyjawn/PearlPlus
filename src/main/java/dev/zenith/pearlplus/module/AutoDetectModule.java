@@ -22,7 +22,6 @@ public class AutoDetectModule extends Module {
     private static final long STABLE_LOCATION_DURATION_MS = 3_000L;
     private static final long STORED_PEARL_REMOVAL_GRACE_MS = 60_000L;
     private static final int POSITION_HISTORY_LIMIT = 8;
-    private static final long WAITING_LOG_INTERVAL_MS = 60_000L;
     // A thrown pearl spawns at the thrower's eye level minus 0.1, while cached players are positioned at their feet.
     private static final double THROWER_EYE_HEIGHT = 1.52;
     private static final double THROWER_SEARCH_RADIUS = 3.0;
@@ -697,6 +696,7 @@ public class AutoDetectModule extends Module {
         private String pearlId;
         private String blockedReason;
         private long waitingLoggedAt;
+        private String lastLoggedReason;
         private final long firstSeenAt;
         private long lastMovedAt;
         private boolean conflictNotified;
@@ -760,15 +760,23 @@ public class AutoDetectModule extends Module {
         }
 
         boolean shouldLogWaiting(long now) {
-            return waitingLoggedAt == 0L || now - waitingLoggedAt >= WAITING_LOG_INTERVAL_MS;
+            // Log once per distinct reason rather than on a repeating timer. A
+            // stasis area near spawn can hold dozens of other players' pearls whose
+            // thrower the server never reports; the old 60s timer reprinted every
+            // one of them every minute forever. Now each pearl logs its reason once
+            // and stays quiet unless that reason actually changes.
+            String reason = waitingReason();
+            return lastLoggedReason == null || !lastLoggedReason.equals(reason);
         }
 
         void markWaitingLogged(long now) {
             this.waitingLoggedAt = now;
+            this.lastLoggedReason = waitingReason();
         }
 
         void clearWaitingLog() {
             this.waitingLoggedAt = 0L;
+            this.lastLoggedReason = null;
         }
 
         boolean conflictNotified() {

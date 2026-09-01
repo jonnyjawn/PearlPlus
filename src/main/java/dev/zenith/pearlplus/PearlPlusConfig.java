@@ -21,6 +21,31 @@ public class PearlPlusConfig {
         public boolean whitelistEnabled = false;
         public boolean dropPearlAfterLoad = true;
         public String loadCommand = "load";
+
+        // Persistent return-home position (set with `.pearlplus sethome`).
+        // null => capture the bot's current position at load time (old behaviour).
+        public HomePos home = null;
+
+        // Anti-stuck tuning. The primary stuck signal is Baritone's own
+        // accepted/failed path result; these deadlines are only backstops for
+        // the pathological case where a path future never completes.
+        public long pathStageTimeoutMs = 20_000;     // + ~0.5s per block of distance
+        public int interactLookTicks = 5;            // ticks to settle aim before clicking
+        public int interactLockTimeoutTicks = 20;    // give up aiming after ~1s
+
+        public static final class HomePos {
+            public int x;
+            public int y;
+            public int z;
+
+            public HomePos() { }
+
+            public HomePos(int x, int y, int z) {
+                this.x = x;
+                this.y = y;
+                this.z = z;
+            }
+        }
     }
 
     public static final class AutoDetectConfig {

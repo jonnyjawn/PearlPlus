@@ -14,11 +14,14 @@ import org.geysermc.mcprotocollib.protocol.data.game.inventory.MoveToHotbarActio
 import dev.zenith.pearlplus.PearlPlusConfig;
 import com.zenith.module.api.Module;
 
+import com.zenith.feature.pathfinder.PathingRequestFuture;
+
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 
 import static com.zenith.Globals.*;
@@ -317,9 +320,52 @@ public class PearlManager {
         return null;
     }
 
-    public void loadPearl(PearlPlusConfig.StoredPearl pearl, String requesterName) {
+    // ---------------------------------------------------------------------
+    //  Anti-stuck load driver.
+    //
+    //  One active operation, held in ACTIVE, advanced one stage per
+    //  ClientBotTick. The ACTIVE reference IS the exclusive lock (non-null ==
+    //  busy). A load is a strict linear FSM and every failure funnels exactly
+    //  once into RETURNING, so the bot always frees the lock and heads home even
+    //  when a stage hangs. Stuck detection is primarily Baritone's own
+    //  accepted/failed path result; a per-stage deadline is only a backstop.
+    // ---------------------------------------------------------------------
+    public enum LoadStart { STARTED, BUSY }
+
+    private enum Stage { NEW, PATHING, INTERACT, RETURNING }
+
+    private static final AtomicReference<PearlOp> ACTIVE = new AtomicReference<>();
+
+    private static final class PearlOp {
+        final PearlManager mgr;
+        final PearlPlusConfig.StoredPearl pearl;
+        final String requester;
+        final int tx, ty, tz;                 // interaction target (trapdoor, or stored block if none found)
+        final Integer hx, hy, hz;             // resolved home (null => don't return)
+        Stage stage = Stage.NEW;
+        long stageDeadlineMs;
+        PathingRequestFuture path;
+        int lookTicksRemaining;
+        int lockTimeoutTicks;
+
+        PearlOp(PearlManager mgr, PearlPlusConfig.StoredPearl pearl, String requester,
+                int tx, int ty, int tz, Integer hx, Integer hy, Integer hz) {
+            this.mgr = mgr;
+            this.pearl = pearl;
+            this.requester = requester;
+            this.tx = tx; this.ty = ty; this.tz = tz;
+            this.hx = hx; this.hy = hy; this.hz = hz;
+        }
+    }
+
+    /** True while a pearl load currently owns the bot. */
+    public static boolean isBusy() {
+        return ACTIVE.get() != null;
+    }
+
+    public LoadStart loadPearl(PearlPlusConfig.StoredPearl pearl, String requesterName) {
         if (pearl == null) {
-            return;
+            return LoadStart.STARTED;
         }
         Proxy proxy = Proxy.getInstance();
         if (proxy == null || !proxy.isConnected() || proxy.isInQueue()) {
@@ -327,14 +373,14 @@ public class PearlManager {
                     .title("Can't Load Pearl")
                     .description("Bot is not online")
                     .errorColor());
-            return;
+            return LoadStart.STARTED;
         }
         if (proxy.hasActivePlayer()) {
             notifier.discordAndIngameNotification(Embed.builder()
                     .title("Can't Load Pearl")
                     .description("Player is controlling")
                     .errorColor());
-            return;
+            return LoadStart.STARTED;
         }
 
         // make sure there is a pearl to drop for the player before walking.
@@ -342,117 +388,219 @@ public class PearlManager {
             ensurePearlsAvailable();
         }
 
-        // remember where we started so we can go back later.
-        BlockPos current = CACHE.getPlayerCache().getThePlayer().blockPos();
-
-        // locate the trapdoor for this pearl
-        BlockPos trapdoorPos = findNearestTrapdoorAround(pearl, 3); // radius 3 is usually plenty
-
-        if (trapdoorPos == null) {
-            info("No trapdoor detected for pearl " + pearl.pearlId
-                    + ", falling back to original behaviour (click stored block)");
-            // fall back
-            final int targetX = pearl.x;
-            final int targetY = pearl.y;
-            final int targetZ = pearl.z;
-            final BlockPos startPos = current;
-
-            BARITONE.rightClickBlock(targetX, targetY, targetZ)
-                    .addExecutedListener(f -> {
-                        var builder = Embed.builder()
-                                .title("Pearl Loaded!")
-                                .addField("Pearl ID", pearl.pearlId, false)
-                                .successColor();
-                        if (requesterName != null) {
-                            builder.addField("Requested By", requesterName, false);
-                        }
-                        notifier.discordAndIngameNotification(builder);
-
-                        if (PLUGIN_CONFIG.autoLoad.dropPearlAfterLoad) {
-                            handlePearlDropAfterLoad(requesterName);
-                        }
-
-                        if (PLUGIN_CONFIG.autoLoad.returnToStartPos) {
-                            BARITONE.pathTo(startPos.x(), startPos.y(), startPos.z())
-                                    .addExecutedListener(f2 -> notifier.discordAndIngameNotification(
-                                            Embed.builder()
-                                                    .description("Returned to start pos")
-                                                    .successColor()
-                                    ));
-                        }
-                    });
-
-            notifier.discordAndIngameNotification(Embed.builder()
-                    .title("Loading Pearl")
-                    .addField("Pearl", pearl.pearlId, false)
-                    .primaryColor());
-            return;
-        }
-
-        int trapX = (int) trapdoorPos.x();
-        int trapY = (int) trapdoorPos.y();
-        int trapZ = (int) trapdoorPos.z();
-        info("Loading pearl " + pearl.pearlId + " using trapdoor at ["
-                + trapX + ", " + trapY + ", " + trapZ + "]");
-
-        // 2) Find a safe adjacent floor block to stand on
-        BlockPos walkPos = findAdjacentWalkableBlock(trapdoorPos);
-
-        int pathX = trapX;
-        int pathZ = trapZ;
-
-        if (walkPos != null) {
-            pathX = (int) walkPos.x();
-            pathZ = (int) walkPos.z();
-            info("Pathing to adjacent walkable block [" + pathX + ", " + walkPos.y() + ", " + pathZ + "]"
-                    + " and then clicking trapdoor");
+        // Resolve the interaction target: the real trapdoor if we can find it,
+        // otherwise fall back to the stored pearl block (same pipeline either way).
+        BlockPos trapdoorPos = findNearestTrapdoorAround(pearl, 3);
+        int tx, ty, tz;
+        if (trapdoorPos != null) {
+            tx = (int) trapdoorPos.x();
+            ty = (int) trapdoorPos.y();
+            tz = (int) trapdoorPos.z();
+            info("Loading pearl " + pearl.pearlId + " using trapdoor at [" + tx + ", " + ty + ", " + tz + "]");
         } else {
-            info("No adjacent walkable block found, pathing directly to trapdoor column [" + pathX + ", " + pathZ + "]");
+            tx = pearl.x; ty = pearl.y; tz = pearl.z;
+            info("No trapdoor detected for pearl " + pearl.pearlId + ", targeting stored block ["
+                    + tx + ", " + ty + ", " + tz + "]");
         }
 
-        final int targetX = trapX;
-        final int targetY = trapY;
-        final int targetZ = trapZ;
-        final int pathTargetX = pathX;
-        final int pathTargetZ = pathZ;
-        final BlockPos startPos = current;
+        // Resolve home: a persistent configured home wins; otherwise capture the
+        // current position so behaviour matches the old default.
+        Integer hx = null, hy = null, hz = null;
+        if (PLUGIN_CONFIG.autoLoad.returnToStartPos) {
+            PearlPlusConfig.AutoLoadConfig.HomePos home = PLUGIN_CONFIG.autoLoad.home;
+            if (home != null) {
+                hx = home.x; hy = home.y; hz = home.z;
+            } else {
+                BlockPos current = CACHE.getPlayerCache().getThePlayer().blockPos();
+                hx = (int) current.x(); hy = (int) current.y(); hz = (int) current.z();
+            }
+        }
 
-        // path to the walkable block and right-click the trapdoor
-        BARITONE.pathTo(pathTargetX, pathTargetZ)
-                .addExecutedListener(pathFuture -> {
-                    // once pathing attempt is "done", try the click regardless of success/failure.
-                    BARITONE.rightClickBlock(targetX, targetY, targetZ)
-                            .addExecutedListener(f -> {
-                                var builder = Embed.builder()
-                                        .title("Pearl Loaded!")
-                                        .addField("Pearl ID", pearl.pearlId, false)
-                                        .successColor();
-                                if (requesterName != null) {
-                                    builder.addField("Requested By", requesterName, false);
-                                }
-                                notifier.discordAndIngameNotification(builder);
+        PearlOp op = new PearlOp(this, pearl, requesterName, tx, ty, tz, hx, hy, hz);
 
-                                // drop a pearl when loaded.
-                                if (PLUGIN_CONFIG.autoLoad.dropPearlAfterLoad) {
-                                    handlePearlDropAfterLoad(requesterName);
-                                }
-
-                                // return to start position.
-                                if (PLUGIN_CONFIG.autoLoad.returnToStartPos) {
-                                    BARITONE.pathTo(startPos.x(), startPos.y(), startPos.z())
-                                            .addExecutedListener(f2 -> notifier.discordAndIngameNotification(
-                                                    Embed.builder()
-                                                            .description("Returned to start pos")
-                                                            .successColor()
-                                            ));
-                                }
-                            });
-                });
+        // The reference IS the lock: reject overlapping requests instead of
+        // launching a second Baritone chain that fights the first.
+        if (!ACTIVE.compareAndSet(null, op)) {
+            return LoadStart.BUSY;
+        }
 
         notifier.discordAndIngameNotification(Embed.builder()
                 .title("Loading Pearl")
                 .addField("Pearl", pearl.pearlId, false)
                 .primaryColor());
+        // op stays NEW; the next ClientBotTick enters PATHING. Every Baritone /
+        // INPUT call happens on the tick thread, so this method never races it.
+        return LoadStart.STARTED;
+    }
+
+    /** Advances the active load one stage. Called every ClientBotTick. */
+    public static void tickLoadDriver() {
+        PearlOp op = ACTIVE.get();
+        if (op == null) return;
+        if (!canOperate()) {
+            abort(op, "bot is not in control (offline, queued, or a player took over)");
+            return;
+        }
+        switch (op.stage) {
+            case NEW -> enterPathing(op);
+            case PATHING -> tickPathing(op);
+            case INTERACT -> tickInteract(op);
+            case RETURNING -> tickReturning(op);
+        }
+    }
+
+    /** Called on ClientBotTick.Stopped (disconnect): free the lock, no home path. */
+    public static void onClientStopped() {
+        PearlOp op = ACTIVE.getAndSet(null);
+        if (op == null) return;
+        safeStop();
+        op.mgr.notifier.discordAndIngameNotification(Embed.builder()
+                .title("Pearl Load Failed")
+                .description("Bot disconnected mid-load")
+                .errorColor());
+        LOG.warn("PearlPlus: load aborted because the client stopped");
+    }
+
+    private static void enterPathing(PearlOp op) {
+        if (GrimInteract.isInPathingRange(op.tx, op.ty, op.tz)) {
+            enterInteract(op);
+            return;
+        }
+        op.path = GrimInteract.pathIntoReach(op.tx, op.ty, op.tz);
+        op.stage = Stage.PATHING;
+        op.stageDeadlineMs = System.currentTimeMillis() + pathTimeoutMs(op.tx, op.ty, op.tz);
+        LOG.info("PearlPlus: pathing to pearl {} target [{}, {}, {}]", op.pearl.pearlId, op.tx, op.ty, op.tz);
+    }
+
+    private static void tickPathing(PearlOp op) {
+        if (op.path != null && op.path.isCompleted()) {
+            if (op.path.isAccepted()) {
+                enterInteract(op);
+            } else {
+                fail(op, "no path to the trapdoor");
+            }
+            return;
+        }
+        if (System.currentTimeMillis() > op.stageDeadlineMs) {
+            safeStop();
+            fail(op, "pathing to the trapdoor timed out");
+        }
+    }
+
+    private static void enterInteract(PearlOp op) {
+        op.stage = Stage.INTERACT;
+        op.lookTicksRemaining = Math.max(0, PLUGIN_CONFIG.autoLoad.interactLookTicks);
+        op.lockTimeoutTicks = Math.max(1, PLUGIN_CONFIG.autoLoad.interactLockTimeoutTicks);
+    }
+
+    private static void tickInteract(PearlOp op) {
+        GrimInteract.lookAt(op.tx, op.ty, op.tz);
+        if (op.lookTicksRemaining > 0) {
+            op.lookTicksRemaining--;    // let the look settle before clicking
+            return;
+        }
+        if (GrimInteract.useItemOnIfLookingAt(op.tx, op.ty, op.tz)) {
+            var builder = Embed.builder()
+                    .title("Pearl Loaded!")
+                    .addField("Pearl ID", op.pearl.pearlId, false)
+                    .successColor();
+            if (op.requester != null) {
+                builder.addField("Requested By", op.requester, false);
+            }
+            op.mgr.notifier.discordAndIngameNotification(builder);
+            if (PLUGIN_CONFIG.autoLoad.dropPearlAfterLoad) {
+                op.mgr.handlePearlDropAfterLoad(op.requester);
+            }
+            enterReturning(op);
+            return;
+        }
+        if (--op.lockTimeoutTicks <= 0) {
+            fail(op, "could not aim at the trapdoor");
+        }
+    }
+
+    private static void enterReturning(PearlOp op) {
+        if (op.hx == null) {
+            finish(op);
+            return;
+        }
+        op.path = GrimInteract.pathHome(op.hx, op.hy, op.hz);
+        op.stage = Stage.RETURNING;
+        op.stageDeadlineMs = System.currentTimeMillis() + pathTimeoutMs(op.hx, op.hy, op.hz);
+    }
+
+    private static void tickReturning(PearlOp op) {
+        if (op.path != null && op.path.isCompleted()) {
+            if (op.path.isAccepted()) {
+                op.mgr.notifier.discordAndIngameNotification(Embed.builder()
+                        .description("Returned to start pos")
+                        .successColor());
+            }
+            finish(op);
+            return;
+        }
+        if (System.currentTimeMillis() > op.stageDeadlineMs) {
+            safeStop();
+            finish(op);     // give up returning home, but still free the lock
+        }
+    }
+
+    /** Report failure, then head home once. RETURNING failure is terminal (no recursion). */
+    private static void fail(PearlOp op, String reason) {
+        LOG.warn("PearlPlus: pearl {} load failed: {}", op.pearl.pearlId, reason);
+        op.mgr.notifier.discordAndIngameNotification(Embed.builder()
+                .title("Pearl Load Failed")
+                .description(reason)
+                .errorColor());
+        enterReturning(op);
+    }
+
+    /** Bot lost control mid-op: stop and release the lock without pathing home. */
+    private static void abort(PearlOp op, String reason) {
+        LOG.warn("PearlPlus: pearl {} load aborted: {}", op.pearl.pearlId, reason);
+        safeStop();
+        op.mgr.notifier.discordAndIngameNotification(Embed.builder()
+                .title("Pearl Load Aborted")
+                .description(reason)
+                .errorColor());
+        finish(op);
+    }
+
+    private static void finish(PearlOp op) {
+        ACTIVE.compareAndSet(op, null);
+    }
+
+    private static boolean canOperate() {
+        Proxy proxy = Proxy.getInstance();
+        return proxy != null && proxy.isConnected() && !proxy.isInQueue() && !proxy.hasActivePlayer();
+    }
+
+    private static void safeStop() {
+        try {
+            BARITONE.stop();
+        } catch (Exception e) {
+            LOG.warn("PearlPlus: failed to stop Baritone", e);
+        }
+    }
+
+    /**
+     * Generous, distance-scaled backstop deadline. Baritone's accepted/failed
+     * result is the real stuck signal; this only catches the pathological case
+     * where the path future never completes, so it must never guillotine a
+     * legitimately long journey.
+     */
+    private static long pathTimeoutMs(int x, int y, int z) {
+        long base = Math.max(5_000L, PLUGIN_CONFIG.autoLoad.pathStageTimeoutMs);
+        double dist = 0;
+        try {
+            if (CACHE != null && CACHE.getPlayerCache() != null && CACHE.getPlayerCache().getThePlayer() != null) {
+                BlockPos p = CACHE.getPlayerCache().getThePlayer().blockPos();
+                double dx = p.x() - x, dy = p.y() - y, dz = p.z() - z;
+                dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+            }
+        } catch (Exception ignored) {
+        }
+        return base + (long) (dist * 500L);   // +0.5s per block of straight-line distance
     }
 
     public String pearlsList(UUID ownerUuid) {
@@ -668,9 +816,7 @@ public class PearlManager {
             if (itemData == null) {
                 return false;
             }
-            info(itemData.name());
-            info("id: "+itemId);
-            
+
             String itemName = itemData.name();
             
             return itemName != null && (
